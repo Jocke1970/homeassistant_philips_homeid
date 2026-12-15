@@ -996,6 +996,14 @@ class PhilipsMQTTClient:
             return
 
         self._connected = False
+        if self._state is not None and self._is_hd9285():
+            with self._lock:
+                self._invalidate_hd9285_ncp()
+                self._state.properties.pop("shadow_power_on", None)
+                self._state.properties.pop("connected", None)
+                self._state.connection_state = "disconnected"
+                snapshot = copy.deepcopy(self._state)
+            self._notify_state_update(snapshot)
         if reason_code == 0:
             _LOGGER.info("MQTT disconnected gracefully")
             return
@@ -1112,6 +1120,16 @@ class PhilipsMQTTClient:
         """Limit the dual-source power rule to the tested model family."""
         return (self._device.model_name or "").upper().startswith("HD9285")
 
+    def _invalidate_hd9285_ncp(self) -> None:
+        """Drop observations from the previous appliance session (lock held)."""
+        if self._state is None:
+            return
+        props = self._state.properties
+        props.pop("airfryer", None)
+        props.pop("hd9285_ncp_status", None)
+        props["hd9285_ncp_ready"] = False
+        self._state.power_on = False
+
     def _reconcile_hd9285_power(self) -> None:
         """Require agreement between reported cloud power and NCP status."""
         if self._state is None:
@@ -1120,6 +1138,7 @@ class PhilipsMQTTClient:
         self._state.power_on = (
             props.get("connected") is True
             and props.get("shadow_power_on") is True
+            and props.get("hd9285_ncp_ready") is True
             and props.get("productState") in ("idle", "active")
             and props.get("hd9285_ncp_status")
             in (
@@ -1143,6 +1162,7 @@ class PhilipsMQTTClient:
         if not reported:
             return
 
+        refresh_hd9285 = False
         device_info = LocalDeviceInfo(
             ip_address="",
             cpp_id=self._device.device_id,
@@ -1154,6 +1174,9 @@ class PhilipsMQTTClient:
         with self._lock:
             if self._state is None:
                 self._state = LocalDeviceState(device_info=device_info)
+
+            was_connected = self._state.properties.get("connected")
+            previous_product = self._state.properties.get("productState")
 
             # shadow/update/accepted only carries the fields that changed in
             # that update, so a partial device report that omits powerOn must
@@ -1173,17 +1196,23 @@ class PhilipsMQTTClient:
             if self._is_hd9285():
                 props = self._state.properties
                 # A boot or a reported device disconnect invalidates the
-                # previous NCP observation, even if its port cache survives.
+                # entire airfryer observation, not just the power flag.
                 if (
-                    props.get("connected") is False
+                    props.get("connected") is not True
                     or props.get("productState") == "init"
                 ):
-                    props.pop("hd9285_ncp_status", None)
+                    self._invalidate_hd9285_ncp()
+                    props.pop("shadow_power_on", None)
+                elif was_connected is not True or previous_product == "init":
+                    refresh_hd9285 = True
                 self._reconcile_hd9285_power()
 
             snapshot = copy.deepcopy(self._state)
 
         self._notify_state_update(snapshot)
+        if refresh_hd9285:
+            # Read-only: do not wake or change settings on reconnect.
+            self.refresh_port_data()
 
     def _handle_ncp_response(self, payload: dict[str, Any]) -> None:
         """Parse NCP response and update device state."""
@@ -1304,6 +1333,21 @@ class PhilipsMQTTClient:
             if self._state is None:
                 self._state = LocalDeviceState(device_info=device_info)
             self._state.connection_state = "connected"
+
+            if port_name == "airfryer" and self._is_hd9285():
+                props = self._state.properties
+                if (
+                    props.get("connected") is not True
+                    or props.get("productState") == "init"
+                ):
+                    # Do not let boot-time deltas recreate invalidated data.
+                    return
+                if (
+                    "status" in properties
+                    and "drawer_open" in properties
+                    and "error" in properties
+                ):
+                    props["hd9285_ncp_ready"] = True
 
             # MUJI air purifiers report flat D-code properties on the Status and
             # filter-read (filtRd) ports. Store those at top level so the air
