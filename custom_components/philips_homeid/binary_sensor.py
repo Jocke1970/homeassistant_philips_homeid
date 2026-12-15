@@ -306,6 +306,16 @@ async def async_setup_entry(
     if ota_entity:
         entities.append(ota_entity)
 
+    if model_name.upper().startswith("HD9285") and coordinator.mqtt_client:
+        for key in (
+            "mqtt_connected",
+            "cloud_connected",
+            "ncp_ready",
+            "activation_ready",
+            "verified_active",
+        ):
+            entities.append(PhilipsHomeIDConnectionSensor(coordinator, key))
+
     _LOGGER.debug("Created %d binary sensors for %s", len(entities), model_name)
     async_add_entities(entities)
 
@@ -383,6 +393,56 @@ class PhilipsHomeIDBinarySensor(PhilipsHomeIDEntity, BinarySensorEntity):
             return False
         desc = self.entity_description
         return self._has_property(desc.property_key, desc.nested_key)
+
+
+class PhilipsHomeIDConnectionSensor(PhilipsHomeIDEntity, BinarySensorEntity):
+    """Expose independent HD9285 link and power observations."""
+
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator: PhilipsHomeIDCoordinator, key: str) -> None:
+        """Initialize a diagnostic that stays visible while offline."""
+        super().__init__(coordinator)
+        self._key = key
+        self._attr_translation_key = f"hd9285_{key}"
+        self._attr_unique_id = f"{coordinator.device_id}_hd9285_{key}"
+        if key in ("mqtt_connected", "cloud_connected", "ncp_ready"):
+            self._attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
+
+    @property
+    def available(self) -> bool:
+        """Report disconnection as off, rather than hiding the diagnostic."""
+        return True
+
+    @property
+    def is_on(self) -> bool | None:
+        """Return the independently verified link or appliance state."""
+        client = self.coordinator.mqtt_client
+        if client is None or not client.connected:
+            return False
+        if self._key == "mqtt_connected":
+            return True
+        state = self.device_state
+        if state is None:
+            return None
+        props = state.properties
+        cloud = props.get("connected") is True
+        if self._key == "cloud_connected":
+            return cloud
+        ncp = cloud and props.get("hd9285_ncp_ready") is True
+        if self._key == "ncp_ready":
+            return ncp
+        if self._key == "verified_active":
+            return ncp and state.power_on is True
+        airfryer = props.get("airfryer", {})
+        return (
+            ncp
+            and props.get("productState") == "standby"
+            and props.get("shadow_power_on") is False
+            and props.get("hd9285_ncp_status") == "standby"
+            and airfryer.get("drawer_open") is False
+            and airfryer.get("error") == 0
+        )
 
 
 class PhilipsHomeIDOtaUpdateAvailable(PhilipsHomeIDEntity, BinarySensorEntity):
