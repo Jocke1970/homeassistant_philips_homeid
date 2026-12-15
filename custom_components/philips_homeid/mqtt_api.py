@@ -1127,6 +1127,10 @@ class PhilipsMQTTClient:
         props = self._state.properties
         props.pop("airfryer", None)
         props.pop("hd9285_ncp_status", None)
+        props.pop("hd9285_status_at", None)
+        props.pop("hd9285_full_status_at", None)
+        props.pop("hd9285_shadow_at", None)
+        props["hd9285_session_at"] = time.monotonic()
         props["hd9285_ncp_ready"] = False
         self._state.power_on = False
 
@@ -1203,8 +1207,12 @@ class PhilipsMQTTClient:
                 ):
                     self._invalidate_hd9285_ncp()
                     props.pop("shadow_power_on", None)
-                elif was_connected is not True or previous_product == "init":
-                    refresh_hd9285 = True
+                else:
+                    props.setdefault("hd9285_session_at", time.monotonic())
+                    if "powerOn" in reported:
+                        props["hd9285_shadow_at"] = time.monotonic()
+                    if was_connected is not True or previous_product == "init":
+                        refresh_hd9285 = True
                 self._reconcile_hd9285_power()
 
             snapshot = copy.deepcopy(self._state)
@@ -1348,6 +1356,9 @@ class PhilipsMQTTClient:
                     and "error" in properties
                 ):
                     props["hd9285_ncp_ready"] = True
+                    props["hd9285_full_status_at"] = time.monotonic()
+                if "status" in properties:
+                    props["hd9285_status_at"] = time.monotonic()
 
             # MUJI air purifiers report flat D-code properties on the Status and
             # filter-read (filtRd) ports. Store those at top level so the air
