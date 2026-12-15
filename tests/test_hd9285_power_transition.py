@@ -13,6 +13,9 @@ from custom_components.philips_homeid.coordinator import PhilipsHomeIDCoordinato
 def _coordinator(status="standby", cloud_on=False):
     coordinator = PhilipsHomeIDCoordinator.__new__(PhilipsHomeIDCoordinator)
     coordinator._hd9285_power_lock = asyncio.Lock()
+    coordinator._is_fusion = True
+    coordinator.device_info = SimpleNamespace(model_name="HD9285")
+    coordinator._ensure_fusion_control_port = AsyncMock(return_value=True)
     coordinator.mqtt_client = MagicMock(connected=True)
     coordinator.mqtt_client.has_cooking_control_port.return_value = True
     props = {
@@ -168,3 +171,37 @@ async def test_second_power_command_is_rejected_while_busy():
     async with coordinator._hd9285_power_lock:
         assert not await coordinator._async_hd9285_power(True)
     coordinator._mqtt_command.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_false_activation_cannot_start_heating():
+    coordinator, _ = _coordinator(status="idle")
+    assert not await coordinator.async_airfryer_start()
+    assert not await coordinator.async_airfryer_keep_warm()
+    coordinator._mqtt_command.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_verified_active_can_start_after_user_request():
+    coordinator, _ = _coordinator(status="setting", cloud_on=True)
+    assert await coordinator.async_airfryer_start()
+    coordinator._mqtt_command.assert_awaited_once_with(
+        "control", {"status": "cooking"}
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_is_blocked_during_power_transition():
+    coordinator, _ = _coordinator(status="setting", cloud_on=True)
+    async with coordinator._hd9285_power_lock:
+        assert not await coordinator.async_airfryer_start()
+    coordinator._mqtt_command.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stop_button_uses_verified_standby():
+    coordinator, _ = _coordinator(status="idle", cloud_on=True)
+    assert await coordinator.async_airfryer_stop()
+    coordinator._mqtt_command.assert_awaited_once_with(
+        "control", {"status": "standby"}
+    )
