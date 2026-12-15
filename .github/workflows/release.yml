@@ -4,8 +4,16 @@ on:
   push:
     branches:
       - main
+      - beta
     paths:
       - 'custom_components/philips_homeid/manifest.json'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   # A version that fails the suite must not reach HACS users.
@@ -26,7 +34,12 @@ jobs:
         id: version
         run: |
           VERSION=$(jq -r '.version' custom_components/philips_homeid/manifest.json)
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          if [[ "$GITHUB_REF_NAME" == "beta" ]]; then
+            [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+b[0-9]+$ ]] || { echo "Beta branch requires a beta version"; exit 1; }
+          else
+            [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Main requires a stable version"; exit 1; }
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Version: $VERSION"
 
       - name: Check if release exists
@@ -57,9 +70,15 @@ jobs:
       - name: Create release
         if: steps.check_release.outputs.exists == 'false'
         run: |
+          EXTRA=()
+          if [[ "$GITHUB_REF_NAME" == "beta" ]]; then
+            EXTRA+=(--prerelease --latest=false)
+          fi
           gh release create "v${{ steps.version.outputs.version }}" \
+            --target "$GITHUB_SHA" \
             --title "v${{ steps.version.outputs.version }}" \
             --generate-notes \
+            "${EXTRA[@]}" \
             philips_homeid.zip
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
