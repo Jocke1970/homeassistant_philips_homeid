@@ -199,6 +199,7 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
         self._background_tasks: set[asyncio.Task[None]] = set()
         # Lock to prevent simultaneous token refreshes (recipe fetch vs MQTT reconnect)
         self._token_lock: asyncio.Lock = asyncio.Lock()
+        self._hd9285_power_lock = asyncio.Lock()
         self._catalog_fetch_running: bool = False
         # Snapshot of entry.options used by the update listener to skip
         # reloads triggered by data-only entry updates (recipe cache, etc.).
@@ -487,6 +488,8 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
 
         # FUSION airfryers: use NCP control port, not shadow update
         if self._is_fusion and is_airfryer:
+            if (self.device_info.model_name or "").upper().startswith("HD9285"):
+                return await self._async_hd9285_power(power_on)
             if not power_on:
                 return await self._mqtt_command(
                     "control", {"status": AIRFRYER_STATUS_STANDBY}
@@ -531,6 +534,174 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
                 self._state.power_on = power_on
             await self.async_request_refresh()
         return result
+
+    def _hd9285_observation(self) -> dict[str, Any]:
+        """Get the current reported appliance state, never desired shadow data."""
+        if not self.mqtt_client or not self.mqtt_client.connected or not self._state:
+            return {}
+        props = self._state.properties
+        if props.get("connected") is not True or props.get("productState") == "init":
+            return {}
+        return props
+
+    async def _hd9285_wait(
+        self, session: float, predicate: Callable[[dict[str, Any]], bool]
+    ) -> bool:
+        """Wait for a report from this session, abort if the session changes."""
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            props = self._hd9285_observation()
+            if props.get("hd9285_session_at") != session:
+                return False
+            if predicate(props):
+                return True
+            await asyncio.sleep(0.2)
+        return False
+
+    async def _hd9285_read(self) -> None:
+        """Request read-only refreshes; never publish desired power on reconnect."""
+        if self.mqtt_client:
+            await self.hass.async_add_executor_job(self.mqtt_client.request_state)
+            await self.hass.async_add_executor_job(self.mqtt_client.refresh_port_data)
+
+    async def _async_hd9285_power(self, power_on: bool) -> bool:
+        """Explicit HD9285 wake/standby with fresh, dual-source confirmation.
+
+        The observed idle event alone can be a false activation. A confirmed
+        standby may be woken through idle and then setting, using the existing
+        preset and temperature unit. Never send a cooking or toggle retry.
+        """
+        if self._hd9285_power_lock.locked():
+            _LOGGER.warning("HD9285 v3: power transition already running")
+            return False
+        async with self._hd9285_power_lock:
+            props = self._hd9285_observation()
+            session = props.get("hd9285_session_at")
+            if session is None:
+                _LOGGER.warning("HD9285 v3: appliance not connected or initializing")
+                return False
+            started = time.monotonic()
+            await self._hd9285_read()
+            if not await self._hd9285_wait(
+                session,
+                lambda p: (
+                    p.get("hd9285_ncp_ready") is True
+                    and p.get("hd9285_full_status_at", 0) >= started
+                    and p.get("hd9285_shadow_at", 0) >= started
+                ),
+            ):
+                _LOGGER.warning("HD9285 v3: fresh appliance state not confirmed")
+                return False
+
+            props = self._hd9285_observation()
+            if props.get("hd9285_session_at") != session:
+                return False
+            status = props.get("hd9285_ncp_status")
+            cloud_on = props.get("shadow_power_on")
+            product = props.get("productState")
+            airfryer = props.get("airfryer", {})
+            active = cloud_on is True and product in ("idle", "active")
+            standby = cloud_on is False and product == "standby"
+
+            if not power_on:
+                if standby and status == AIRFRYER_STATUS_STANDBY:
+                    return True
+                # A standby write can wake this model when it is already off.
+                if not active or not self._state or not self._state.power_on:
+                    _LOGGER.warning("HD9285 v3: ambiguous state; standby not sent")
+                    return False
+                sent = time.monotonic()
+                if not await self._mqtt_command(
+                    "control", {"status": AIRFRYER_STATUS_STANDBY}
+                ):
+                    return False
+                await self._hd9285_read()
+                confirmed = await self._hd9285_wait(
+                    session,
+                    lambda p: (
+                        p.get("shadow_power_on") is False
+                        and p.get("productState") == "standby"
+                        and p.get("hd9285_ncp_status") == AIRFRYER_STATUS_STANDBY
+                        and p.get("hd9285_status_at", 0) >= sent
+                        and p.get("hd9285_shadow_at", 0) >= sent
+                    ),
+                )
+                if not confirmed:
+                    _LOGGER.warning("HD9285 v3: standby not confirmed")
+                return confirmed
+
+            if active and self._state and self._state.power_on:
+                return True
+            if (
+                not standby
+                or status not in (AIRFRYER_STATUS_STANDBY, AIRFRYER_STATUS_IDLE)
+                or airfryer.get("drawer_open") is not False
+                or airfryer.get("error") != 0
+                or props.get("productError") not in (0, "0")
+                or type(airfryer.get("preset")) is not int
+                or type(airfryer.get("temp_unit")) is not bool
+                or not self.mqtt_client
+                or not self.mqtt_client.has_cooking_control_port()
+            ):
+                _LOGGER.warning("HD9285 v3: wake prerequisites not met")
+                return False
+
+            if status == AIRFRYER_STATUS_STANDBY:
+                sent = time.monotonic()
+                _LOGGER.debug("HD9285 v3: sending idle")
+                if not await self._mqtt_command(
+                    "control", {"status": AIRFRYER_STATUS_IDLE}
+                ):
+                    return False
+                if not await self._hd9285_wait(
+                    session,
+                    lambda p: (
+                        p.get("hd9285_ncp_status") == AIRFRYER_STATUS_IDLE
+                        and p.get("hd9285_status_at", 0) >= sent
+                    ),
+                ):
+                    _LOGGER.warning("HD9285 v3: idle not confirmed")
+                    return False
+
+            props = self._hd9285_observation()
+            airfryer = props.get("airfryer", {})
+            if (
+                props.get("hd9285_session_at") != session
+                or props.get("hd9285_ncp_status") != AIRFRYER_STATUS_IDLE
+                or airfryer.get("drawer_open") is not False
+                or airfryer.get("error") != 0
+                or props.get("productError") not in (0, "0")
+                or type(airfryer.get("preset")) is not int
+                or type(airfryer.get("temp_unit")) is not bool
+            ):
+                return False
+            sent = time.monotonic()
+            _LOGGER.debug("HD9285 v3: sending setting with current preset")
+            if not await self._mqtt_command(
+                "control",
+                {
+                    "preset": airfryer["preset"],
+                    "temp_unit": airfryer["temp_unit"],
+                    "status": AIRFRYER_STATUS_SETTING,
+                },
+            ):
+                return False
+            await self._hd9285_read()
+            confirmed = await self._hd9285_wait(
+                session,
+                lambda p: (
+                    p.get("shadow_power_on") is True
+                    and p.get("productState") in ("idle", "active")
+                    and p.get("hd9285_ncp_status") == AIRFRYER_STATUS_SETTING
+                    and p.get("hd9285_status_at", 0) >= sent
+                    and p.get("hd9285_shadow_at", 0) >= sent
+                ),
+            )
+            if confirmed:
+                _LOGGER.info("HD9285 v3: activation confirmed by Shadow and NCP")
+            else:
+                _LOGGER.warning("HD9285 v3: activation not confirmed")
+            return confirmed
 
     async def async_set_mode(self, mode: str) -> bool:
         """Set device mode."""
