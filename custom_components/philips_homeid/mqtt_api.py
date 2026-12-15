@@ -1108,6 +1108,33 @@ class PhilipsMQTTClient:
         except Exception:
             _LOGGER.exception("Error handling MQTT message on %s", msg.topic)
 
+    def _is_hd9285(self) -> bool:
+        """Limit the dual-source power rule to the tested model family."""
+        return (self._device.model_name or "").upper().startswith("HD9285")
+
+    def _reconcile_hd9285_power(self) -> None:
+        """Require agreement between reported cloud power and NCP status."""
+        if self._state is None:
+            return
+        props = self._state.properties
+        self._state.power_on = (
+            props.get("connected") is True
+            and props.get("shadow_power_on") is True
+            and props.get("productState") in ("idle", "active")
+            and props.get("hd9285_ncp_status")
+            in (
+                "idle",
+                "setting",
+                "cooking",
+                "pause",
+                "precook",
+                "parasetting",
+                "maintain",
+                "user_action",
+                "finish",
+            )
+        )
+
     def _handle_shadow(self, payload: dict[str, Any]) -> None:
         """Parse shadow document and update device state."""
         state = payload.get("state", {})
@@ -1132,13 +1159,27 @@ class PhilipsMQTTClient:
             # that update, so a partial device report that omits powerOn must
             # not be read as power off. Only update when the key is present.
             if "powerOn" in reported:
-                self._state.power_on = reported["powerOn"]
+                if self._is_hd9285():
+                    self._state.properties["shadow_power_on"] = reported["powerOn"]
+                else:
+                    self._state.power_on = reported["powerOn"]
             self._state.connection_state = "connected"
 
             # Merge reported properties into state
             for key, value in reported.items():
                 if key != "powerOn":
                     self._state.properties[key] = value
+
+            if self._is_hd9285():
+                props = self._state.properties
+                # A boot or a reported device disconnect invalidates the
+                # previous NCP observation, even if its port cache survives.
+                if (
+                    props.get("connected") is False
+                    or props.get("productState") == "init"
+                ):
+                    props.pop("hd9285_ncp_status", None)
+                self._reconcile_hd9285_power()
 
             snapshot = copy.deepcopy(self._state)
 
@@ -1288,7 +1329,19 @@ class PhilipsMQTTClient:
                 # Update power state from device port data
                 # Only update when status is actually present (devcurst_s merges
                 # into airfryer but has no status field).
-                if port_name == "airfryer" and "status" in properties:
+                if (
+                    port_name == "airfryer"
+                    and "status" in properties
+                    and self._is_hd9285()
+                ):
+                    props = self._state.properties
+                    if (
+                        props.get("connected") is True
+                        and props.get("productState") != "init"
+                    ):
+                        props["hd9285_ncp_status"] = properties["status"]
+                    self._reconcile_hd9285_power()
+                elif port_name == "airfryer" and "status" in properties:
                     port_status = properties["status"]
                     self._state.power_on = port_status in (
                         "cooking",
