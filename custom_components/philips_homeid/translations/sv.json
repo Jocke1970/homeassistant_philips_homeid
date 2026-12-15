@@ -535,6 +535,21 @@
       }
     },
     "binary_sensor": {
+      "hd9285_mqtt_connected": {
+        "name": "MQTT ansluten"
+      },
+      "hd9285_cloud_connected": {
+        "name": "Moln anslutet"
+      },
+      "hd9285_ncp_ready": {
+        "name": "NCP redo"
+      },
+      "hd9285_activation_ready": {
+        "name": "Redo för aktivering"
+      },
+      "hd9285_verified_active": {
+        "name": "Verifierat aktiverad"
+      },
       "filter_replace_required": {
         "name": "Filterbyte krävs"
       },
