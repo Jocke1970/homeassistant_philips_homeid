@@ -472,6 +472,16 @@ def _cleanup_stale_entities(
         _LOGGER.debug("Skipping stale entity cleanup: no device state yet")
         return
 
+    # HD9285 deliberately discards stale NCP properties on reconnect. A
+    # discovery response alone is not proof that its entities are obsolete.
+    if (
+        (device.model_name or "").upper().startswith("HD9285")
+        and coordinator.mqtt_client is not None
+        and state.properties.get("hd9285_ncp_ready") is not True
+    ):
+        _LOGGER.debug("Skipping stale entity cleanup: HD9285 NCP not ready")
+        return
+
     # Don't clean up if the device has a known airfryer port but no airfryer
     # data yet - the first poll may have missed it.
     if isinstance(device.airfryer_port, str) and "airfryer" not in state.properties:
