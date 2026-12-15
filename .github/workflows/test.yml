@@ -2,7 +2,7 @@ name: Tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev, beta]
   pull_request:
   workflow_dispatch:
   # Callable, so the release gates on this suite itself rather than on a
