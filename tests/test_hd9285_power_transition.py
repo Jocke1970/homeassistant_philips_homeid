@@ -149,9 +149,7 @@ async def test_ambiguous_standby_does_not_send_toggle():
 async def test_power_off_requires_both_sources():
     coordinator, _ = _coordinator(status="idle", cloud_on=True)
     assert await coordinator._async_hd9285_power(False)
-    coordinator._mqtt_command.assert_awaited_once_with(
-        "control", {"status": "standby"}
-    )
+    coordinator._mqtt_command.assert_awaited_once_with("control", {"status": "standby"})
 
 
 @pytest.mark.asyncio
@@ -160,9 +158,7 @@ async def test_false_off_is_not_retried():
     coordinator._mqtt_command.side_effect = None
     coordinator._mqtt_command.return_value = True
     assert not await coordinator._async_hd9285_power(False)
-    coordinator._mqtt_command.assert_awaited_once_with(
-        "control", {"status": "standby"}
-    )
+    coordinator._mqtt_command.assert_awaited_once_with("control", {"status": "standby"})
 
 
 @pytest.mark.asyncio
@@ -185,9 +181,7 @@ async def test_false_activation_cannot_start_heating():
 async def test_verified_active_can_start_after_user_request():
     coordinator, _ = _coordinator(status="setting", cloud_on=True)
     assert await coordinator.async_airfryer_start()
-    coordinator._mqtt_command.assert_awaited_once_with(
-        "control", {"status": "cooking"}
-    )
+    coordinator._mqtt_command.assert_awaited_once_with("control", {"status": "cooking"})
 
 
 @pytest.mark.asyncio
@@ -202,6 +196,4 @@ async def test_start_is_blocked_during_power_transition():
 async def test_stop_button_uses_verified_standby():
     coordinator, _ = _coordinator(status="idle", cloud_on=True)
     assert await coordinator.async_airfryer_stop()
-    coordinator._mqtt_command.assert_awaited_once_with(
-        "control", {"status": "standby"}
-    )
+    coordinator._mqtt_command.assert_awaited_once_with("control", {"status": "standby"})
