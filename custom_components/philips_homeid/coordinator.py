@@ -100,6 +100,17 @@ _LOGGER = logging.getLogger(__name__)
 _WRITE_REPLY_TIMEOUT = 5.0
 
 
+def _uses_hd9285_power(coordinator: PhilipsHomeIDCoordinator) -> bool:
+    """Identify only the FUSION model with verified dual-source power."""
+    device = getattr(coordinator, "device_info", None)
+    model = getattr(device, "model_name", None)
+    return (
+        coordinator._is_fusion
+        and isinstance(model, str)
+        and model.upper().startswith("HD9285")
+    )
+
+
 class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
     """Coordinator for Philips HomeID devices using local API."""
 
@@ -488,7 +499,7 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
 
         # FUSION airfryers: use NCP control port, not shadow update
         if self._is_fusion and is_airfryer:
-            if (self.device_info.model_name or "").upper().startswith("HD9285"):
+            if _uses_hd9285_power(self):
                 return await self._async_hd9285_power(power_on)
             if not power_on:
                 return await self._mqtt_command(
@@ -534,6 +545,21 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
                 self._state.power_on = power_on
             await self.async_request_refresh()
         return result
+
+    def _hd9285_can_start(self) -> bool:
+        """Block heating from an unverified activation or power transition."""
+        props = self._hd9285_observation()
+        airfryer = props.get("airfryer", {})
+        return (
+            not self._hd9285_power_lock.locked()
+            and self._state is not None
+            and self._state.power_on is True
+            and props.get("hd9285_ncp_ready") is True
+            and props.get("hd9285_ncp_status") in ("idle", "setting", "pause")
+            and airfryer.get("drawer_open") is False
+            and airfryer.get("error") == 0
+            and props.get("productError") in (0, "0")
+        )
 
     def _hd9285_observation(self) -> dict[str, Any]:
         """Get the current reported appliance state, never desired shadow data."""
@@ -745,7 +771,11 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
         set_settings before the user presses start.
         """
         if self._is_fusion:
+            if _uses_hd9285_power(self) and not self._hd9285_can_start():
+                return False
             await self._ensure_fusion_control_port()
+            if _uses_hd9285_power(self) and not self._hd9285_can_start():
+                return False
             # No preheat flag here: an HD9875 refuses a start carrying one
             # with NCP port_error, so the cook would not start at all.
             return await self._mqtt_command(
@@ -781,6 +811,8 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
     async def async_airfryer_stop(self) -> bool:
         """Stop airfryer and return to standby."""
         if self._is_fusion:
+            if _uses_hd9285_power(self):
+                return await self._async_hd9285_power(False)
             if self.airfryer_style_port() in VENUS_STYLE_PORTS:
                 # mainmenu is also what wakes a Venus, so from standby there
                 # is nothing to stop and sending it would turn it on.
@@ -924,7 +956,11 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
         # read a Celsius keep warm setpoint as Fahrenheit.
         raw_unit = self._current_raw_temp_unit()
         if self._is_fusion:
+            if _uses_hd9285_power(self) and not self._hd9285_can_start():
+                return False
             await self._ensure_fusion_control_port()
+            if _uses_hd9285_power(self) and not self._hd9285_can_start():
+                return False
             # Wake from standby if needed
             if self._get_airfryer_status() == AIRFRYER_STATUS_STANDBY:
                 wake = self._fusion_wake_status
@@ -952,7 +988,13 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
             # appliance still holds, not on keep warm.
             if not await self._mqtt_command("control", props):
                 return False
-            await self._wait_for_status(self._fusion_setting_status, timeout=10)
+            settings_confirmed = await self._wait_for_status(
+                self._fusion_setting_status, timeout=10
+            )
+            if _uses_hd9285_power(self) and (
+                not settings_confirmed or not self._hd9285_can_start()
+            ):
+                return False
             return await self._mqtt_command(
                 "control", {"status": AIRFRYER_STATUS_COOKING}
             )
