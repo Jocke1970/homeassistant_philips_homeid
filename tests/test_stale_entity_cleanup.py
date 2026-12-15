@@ -128,3 +128,11 @@ def test_espresso_entities_are_cleaned_once_both_ports_report():
     coordinator.device_info.espresso_port = True
     registry = _run_cleanup(coordinator, [MAINSTATE, HARDNESS])
     registry.async_remove.assert_called_once_with(f"sensor.{HARDNESS}")
+
+
+def test_hd9285_incomplete_session_preserves_entities():
+    coordinator = _coordinator(_state({"hd9285_ncp_ready": False}))
+    coordinator.device_info.model_name = "HD9285"
+    coordinator.mqtt_client = MagicMock()
+    registry = _run_cleanup(coordinator, [PM1, TVOC])
+    registry.async_remove.assert_not_called()
