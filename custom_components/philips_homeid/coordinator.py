@@ -31,7 +31,7 @@ import logging
 import secrets
 import time
 from collections.abc import Callable, Coroutine
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -49,6 +49,9 @@ from .const import (
     CONF_CLOUD_REFRESH_TOKEN,
     CONF_CPP_ID,
     CONF_DEVICE_ID,
+    CONF_HD9285_AUTO_OFF,
+    CONF_HD9285_AUTO_OFF_MINUTES,
+    CONF_HD9285_MAINS_SWITCH,
     CONF_MY_PRESETS,
     CONF_MY_PRESETS_FETCHED,
     CONF_MY_PRESETS_LANGUAGE,
@@ -59,6 +62,7 @@ from .const import (
     CONF_SCAN_INTERVAL,
     CONF_TENANT,
     CONF_THING_NAME,
+    DEFAULT_HD9285_AUTO_OFF_MINUTES,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     FUSION_ACTIVE_HEARTBEAT_INTERVAL,
@@ -70,6 +74,7 @@ from .const import (
     RITA_BUILTIN_DRINK_OFFSET,
     RITA_BUILTIN_DRINKS,
 )
+from .hd9285_auto_off import CompletionTracker, same_mains_session, verified_standby
 from .local_api import (
     AIRFRYER_STATUS_COOKING,
     AIRFRYER_STATUS_IDLE,
@@ -211,6 +216,11 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
         # Lock to prevent simultaneous token refreshes (recipe fetch vs MQTT reconnect)
         self._token_lock: asyncio.Lock = asyncio.Lock()
         self._hd9285_power_lock = asyncio.Lock()
+        self._hd9285_completion = CompletionTracker()
+        self._hd9285_off_deadline: datetime | None = None
+        self._hd9285_off_handle: asyncio.TimerHandle | None = None
+        self._hd9285_off_generation = 0
+        self._hd9285_mains_since: datetime | None = None
         self._catalog_fetch_running: bool = False
         # Snapshot of entry.options used by the update listener to skip
         # reloads triggered by data-only entry updates (recipe cache, etc.).
@@ -269,6 +279,8 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
         self._last_update_time = time.monotonic()
         self._consecutive_failures = 0
         self._update_polling_interval(state)
+        if _uses_hd9285_power(self):
+            self._hd9285_observe_completion()
         if new_properties:
             self._notify_new_properties(new_properties)
         self._inject_recipe_name()
@@ -366,6 +378,8 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
                 # heartbeat would only repeat this warning. The first push
                 # after the reconnect restores it.
                 self._update_polling_interval(None)
+                if _uses_hd9285_power(self):
+                    self._hd9285_cancel_auto_off()
         # A heartbeat that fails is the reconnect's problem, not this one's.
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("MQTT heartbeat error: %s", err)
@@ -440,6 +454,10 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
         """
         if not self.mqtt_client:
             return False
+        if getattr(self, "_hd9285_completion", None) is not None and _uses_hd9285_power(
+            self
+        ):
+            self._hd9285_cancel_auto_off()
         accepted, status, name = await self.hass.async_add_executor_job(
             self.mqtt_client.send_port_command_and_wait,
             port,
@@ -570,6 +588,130 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
             return {}
         return props
 
+    @property
+    def hd9285_off_deadline(self) -> datetime | None:
+        """Return the scheduled shutdown time, if any."""
+        return self._hd9285_off_deadline
+
+    def _hd9285_mains_entity(self) -> str | None:
+        options = self.config_entry.options
+        entity = options.get(CONF_HD9285_MAINS_SWITCH)
+        if (
+            options.get(CONF_HD9285_AUTO_OFF) is True
+            and isinstance(entity, str)
+            and entity.startswith("switch.")
+        ):
+            return entity
+        return None
+
+    def _hd9285_cancel_auto_off(self, *, reset: bool = True) -> None:
+        # Some unit tests construct a coordinator without calling __init__.
+        tracker = getattr(self, "_hd9285_completion", None)
+        if tracker is None:
+            return
+        if reset:
+            tracker.reset()
+        if self._hd9285_off_deadline is None:
+            return
+        self._hd9285_off_generation += 1
+        self._hd9285_off_deadline = None
+        self._hd9285_mains_since = None
+        if self._hd9285_off_handle is not None:
+            self._hd9285_off_handle.cancel()
+            self._hd9285_off_handle = None
+        self.async_update_listeners()
+
+    def _hd9285_observe_completion(self) -> None:
+        if getattr(self, "_hd9285_completion", None) is None:
+            return
+        entity = self._hd9285_mains_entity()
+        if entity is None or self._state is None:
+            return
+        plug = self.hass.states.get(entity)
+        if plug is None or plug.state != "on":
+            self._hd9285_cancel_auto_off()
+            return
+        if self._hd9285_off_deadline is not None and not same_mains_session(
+            plug, self._hd9285_mains_since
+        ):
+            self._hd9285_cancel_auto_off()
+            return
+        props = self._hd9285_observation()
+        action = self._hd9285_completion.observe(props, self._state.power_on)
+        if action == "cancel":
+            self._hd9285_cancel_auto_off(reset=False)
+        elif action == "arm":
+            minutes = self.config_entry.options.get(
+                CONF_HD9285_AUTO_OFF_MINUTES, DEFAULT_HD9285_AUTO_OFF_MINUTES
+            )
+            if not isinstance(minutes, int) or not 5 <= minutes <= 60:
+                return
+            self._hd9285_off_generation += 1
+            generation = self._hd9285_off_generation
+            self._hd9285_mains_since = plug.last_changed
+            self._hd9285_off_deadline = datetime.now(UTC) + timedelta(minutes=minutes)
+            self._hd9285_off_handle = self.hass.loop.call_later(
+                minutes * 60, self._hd9285_auto_off_due, generation
+            )
+
+    def _hd9285_auto_off_due(self, generation: int) -> None:
+        self._hd9285_off_handle = None
+        self._create_tracked_task(self._hd9285_auto_off(generation))
+
+    async def _hd9285_auto_off(self, generation: int) -> None:
+        """Cut only configured mains and only after fresh dual-source standby."""
+        try:
+            if (
+                generation != self._hd9285_off_generation
+                or self._hd9285_off_deadline is None
+                or self._hd9285_power_lock.locked()
+            ):
+                return
+            async with self._hd9285_power_lock:
+                entity = self._hd9285_mains_entity()
+                props = self._hd9285_observation()
+                session = props.get("hd9285_session_at")
+                if (
+                    entity is None
+                    or session is None
+                    or session != self._hd9285_completion.session
+                    or not same_mains_session(
+                        self.hass.states.get(entity), self._hd9285_mains_since
+                    )
+                ):
+                    return
+                started = time.monotonic()
+                await self._hd9285_read()
+                if not await self._hd9285_wait(
+                    session,
+                    lambda p: (
+                        p.get("hd9285_ncp_ready") is True
+                        and p.get("hd9285_full_status_at", 0) >= started
+                        and p.get("hd9285_shadow_at", 0) >= started
+                    ),
+                ):
+                    return
+                props = self._hd9285_observation()
+                if (
+                    generation == self._hd9285_off_generation
+                    and self._state is not None
+                    and props.get("hd9285_session_at") == session
+                    and verified_standby(props, self._state.power_on)
+                    and props.get("airfryer", {}).get("error") == 0
+                    and props.get("productError") in (0, "0")
+                    and same_mains_session(
+                        self.hass.states.get(entity), self._hd9285_mains_since
+                    )
+                ):
+                    await self.hass.services.async_call(
+                        "switch", "turn_off", {"entity_id": entity}, blocking=True
+                    )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("HD9285 automatic mains shutdown cancelled: %s", err)
+        finally:
+            if generation == self._hd9285_off_generation:
+                self._hd9285_cancel_auto_off()
+
     async def _hd9285_wait(
         self, session: float, predicate: Callable[[dict[str, Any]], bool]
     ) -> bool:
@@ -600,6 +742,8 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
         if self._hd9285_power_lock.locked():
             _LOGGER.warning("HD9285 v3: power transition already running")
             return False
+        if power_on:
+            self._hd9285_cancel_auto_off()
         async with self._hd9285_power_lock:
             props = self._hd9285_observation()
             session = props.get("hd9285_session_at")
@@ -2418,6 +2562,7 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
         a task from the old coordinator cannot refresh the cloud token
         alongside the one that replaces it.
         """
+        self._hd9285_cancel_auto_off()
         for task in list(self._background_tasks):
             if not task.done():
                 task.cancel()

@@ -28,13 +28,15 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.components.sensor import (
+    SensorDeviceClass,
     SensorEntity,
 )
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_time_interval
@@ -89,7 +91,7 @@ async def async_setup_entry(
             )
             property_to_description[key] = description
 
-    entities: list[PhilipsHomeIDSensor] = []
+    entities: list[SensorEntity] = []
     # Track property keys this platform has created, so dynamic creation dedups
     # per-platform. The coordinator's shared seen-set would let another platform
     # that reads the same property (sensor water_level and binary_sensor
@@ -130,6 +132,9 @@ async def async_setup_entry(
         entities.append(
             PhilipsHomeIDSensor(coordinator, description, coordinator.device_id)
         )
+
+    if model_name.upper().startswith("HD9285") and coordinator.mqtt_client:
+        entities.append(HD9285AutoOffDeadline(coordinator))
 
     _LOGGER.debug("Created %d sensors for %s", len(entities), model_name)
     async_add_entities(entities)
@@ -270,3 +275,19 @@ class PhilipsHomeIDSensor(PhilipsHomeIDEntity, SensorEntity):
             return False
         desc = self.entity_description
         return self._has_property(desc.property_key, desc.nested_key)
+
+
+class HD9285AutoOffDeadline(PhilipsHomeIDEntity, SensorEntity):
+    """Timestamp for the backend-owned automatic mains shutdown."""
+
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_translation_key = "hd9285_auto_off_deadline"
+
+    def __init__(self, coordinator: PhilipsHomeIDCoordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.device_id}_hd9285_auto_off_deadline"
+
+    @property
+    def native_value(self) -> datetime | None:
+        return self.coordinator.hd9285_off_deadline

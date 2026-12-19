@@ -108,7 +108,10 @@
       "init": {
         "data": {
           "scan_interval": "Polling interval (seconds)",
-          "active_scan_interval": "Active polling interval while cooking (seconds)"
+          "active_scan_interval": "Active polling interval while cooking (seconds)",
+          "hd9285_auto_off": "Automatic mains shutdown (HD9285)",
+          "hd9285_auto_off_minutes": "Delay after program completion (minutes)",
+          "hd9285_mains_switch": "Mains switch (smart plug)"
         }
       }
     }
@@ -532,6 +535,9 @@
           "filter_replace": "Replace the filter",
           "filter_lock": "Filter lock warning"
         }
+      },
+      "hd9285_auto_off_deadline": {
+        "name": "Automatic shutdown time"
       }
     },
     "binary_sensor": {
@@ -597,6 +603,9 @@
       },
       "feeder_connectivity": {
         "name": "Cloud connection"
+      },
+      "hd9285_verified_standby": {
+        "name": "Verified standby"
       }
     },
     "button": {

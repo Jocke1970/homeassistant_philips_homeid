@@ -187,3 +187,9 @@ RITA_BUILTIN_DRINK_OFFSET = 1000
 # (RitaRecipesPortDeserializer, ObserveActiveRitaProfileUseCase), and it pads
 # every profile's recipeIdOrderList to the same count (RitaProfileMapperKt).
 RITA_RECIPES_PER_PROFILE = 8
+
+# HD9285 optional automatic mains shutdown
+CONF_HD9285_AUTO_OFF = "hd9285_auto_off"
+CONF_HD9285_MAINS_SWITCH = "hd9285_mains_switch"
+CONF_HD9285_AUTO_OFF_MINUTES = "hd9285_auto_off_minutes"
+DEFAULT_HD9285_AUTO_OFF_MINUTES = 15

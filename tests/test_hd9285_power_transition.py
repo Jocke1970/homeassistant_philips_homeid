@@ -2,12 +2,14 @@
 
 import asyncio
 import time
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from custom_components.philips_homeid.coordinator import PhilipsHomeIDCoordinator
+from custom_components.philips_homeid.hd9285_auto_off import CompletionTracker
 
 
 def _coordinator(status="standby", cloud_on=False):
@@ -197,3 +199,59 @@ async def test_stop_button_uses_verified_standby():
     coordinator, _ = _coordinator(status="idle", cloud_on=True)
     assert await coordinator.async_airfryer_stop()
     coordinator._mqtt_command.assert_awaited_once_with("control", {"status": "standby"})
+
+
+def _auto_off_coordinator():
+    coordinator, props = _coordinator()
+    now = datetime.now(UTC)
+    coordinator._hd9285_completion = CompletionTracker()
+    coordinator._hd9285_completion.session = 1.0
+    coordinator._hd9285_off_deadline = now
+    coordinator._hd9285_off_handle = None
+    coordinator._hd9285_off_generation = 1
+    coordinator._hd9285_mains_since = now
+    coordinator.config_entry = SimpleNamespace(
+        options={
+            "hd9285_auto_off": True,
+            "hd9285_mains_switch": "switch.airfryer",
+        }
+    )
+    coordinator.hass = MagicMock()
+    coordinator.hass.states.get.return_value = SimpleNamespace(
+        state="on", last_changed=now
+    )
+    coordinator.hass.services.async_call = AsyncMock()
+    coordinator.async_update_listeners = MagicMock()
+    props["airfryer"]["drawer_open"] = True
+    return coordinator, props
+
+
+@pytest.mark.asyncio
+async def test_auto_off_verified_standby_with_open_drawer():
+    coordinator, _ = _auto_off_coordinator()
+    await coordinator._hd9285_auto_off(1)
+    coordinator.hass.services.async_call.assert_awaited_once_with(
+        "switch", "turn_off", {"entity_id": "switch.airfryer"}, blocking=True
+    )
+    assert coordinator.hd9285_off_deadline is None
+    coordinator._mqtt_command.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["active", "session", "stale", "plug", "cancelled"])
+async def test_auto_off_fails_closed(reason):
+    coordinator, props = _auto_off_coordinator()
+    if reason == "active":
+        props["hd9285_ncp_status"] = "cooking"
+        coordinator._state.power_on = True
+    elif reason == "session":
+        props["hd9285_session_at"] = 2.0
+    elif reason == "stale":
+        coordinator._hd9285_read = AsyncMock()
+    elif reason == "plug":
+        coordinator.hass.states.get.return_value.state = "off"
+    else:
+        coordinator._hd9285_cancel_auto_off()
+    await coordinator._hd9285_auto_off(1)
+    coordinator.hass.services.async_call.assert_not_awaited()
+    coordinator._mqtt_command.assert_not_awaited()

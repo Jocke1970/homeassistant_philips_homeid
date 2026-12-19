@@ -108,7 +108,10 @@
       "init": {
         "data": {
           "scan_interval": "Pollningsintervall (sekunder)",
-          "active_scan_interval": "Aktivt pollningsintervall under tillagning (sekunder)"
+          "active_scan_interval": "Aktivt pollningsintervall under tillagning (sekunder)",
+          "hd9285_auto_off": "Automatisk huvudströmsavstängning (HD9285)",
+          "hd9285_auto_off_minutes": "Fördröjning efter avslutat program (minuter)",
+          "hd9285_mains_switch": "Huvudströmsbrytare (smartuttag)"
         }
       }
     }
@@ -532,6 +535,9 @@
           "filter_replace": "Byt filtret",
           "filter_lock": "Varning för filterlås"
         }
+      },
+      "hd9285_auto_off_deadline": {
+        "name": "Automatisk avstängningstid"
       }
     },
     "binary_sensor": {
@@ -597,6 +603,9 @@
       },
       "feeder_connectivity": {
         "name": "Molnanslutning"
+      },
+      "hd9285_verified_standby": {
+        "name": "Verifierat viloläge"
       }
     },
     "button": {

@@ -37,6 +37,8 @@ from homeassistant.config_entries import ConfigFlowResult
 from homeassistant.const import CONF_HOST
 from homeassistant.core import callback
 from homeassistant.helpers.selector import (
+    EntitySelector,
+    EntitySelectorConfig,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
@@ -60,6 +62,9 @@ from .const import (
     CONF_CPP_ID,
     CONF_DEVICE_ID,
     CONF_ENCRYPTION_KEY,
+    CONF_HD9285_AUTO_OFF,
+    CONF_HD9285_AUTO_OFF_MINUTES,
+    CONF_HD9285_MAINS_SWITCH,
     CONF_IS_FEEDER,
     CONF_IS_FUSION,
     CONF_MODEL,
@@ -70,6 +75,7 @@ from .const import (
     CONF_TENANT,
     CONF_THING_NAME,
     CONF_USE_HTTPS,
+    DEFAULT_HD9285_AUTO_OFF_MINUTES,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     FUSION_MQTT_HOST,
@@ -1396,20 +1402,38 @@ class PhilipsHomeIDOptionsFlow(config_entries.OptionsFlow):
             return self.async_create_entry(title="", data=user_input)
 
         options = self.config_entry.options
-        return self.async_show_form(
-            step_id="init",
-            data_schema=vol.Schema(
-                {
-                    vol.Optional(
-                        CONF_SCAN_INTERVAL,
-                        default=options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
-                    ): vol.All(vol.Coerce(int), vol.Range(min=10, max=300)),
-                    vol.Optional(
-                        CONF_ACTIVE_SCAN_INTERVAL,
-                        default=options.get(
-                            CONF_ACTIVE_SCAN_INTERVAL, ACTIVE_SCAN_INTERVAL
-                        ),
-                    ): vol.All(vol.Coerce(int), vol.Range(min=5, max=60)),
-                }
-            ),
-        )
+        fields: dict[Any, Any] = {
+            vol.Optional(
+                CONF_SCAN_INTERVAL,
+                default=options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
+            ): vol.All(vol.Coerce(int), vol.Range(min=10, max=300)),
+            vol.Optional(
+                CONF_ACTIVE_SCAN_INTERVAL,
+                default=options.get(CONF_ACTIVE_SCAN_INTERVAL, ACTIVE_SCAN_INTERVAL),
+            ): vol.All(vol.Coerce(int), vol.Range(min=5, max=60)),
+        }
+        if self.config_entry.data.get(CONF_IS_FUSION) and str(
+            self.config_entry.data.get(CONF_MODEL, "")
+        ).upper().startswith("HD9285"):
+            fields[
+                vol.Optional(
+                    CONF_HD9285_AUTO_OFF,
+                    default=options.get(CONF_HD9285_AUTO_OFF, False),
+                )
+            ] = bool
+            fields[
+                vol.Optional(
+                    CONF_HD9285_AUTO_OFF_MINUTES,
+                    default=options.get(
+                        CONF_HD9285_AUTO_OFF_MINUTES, DEFAULT_HD9285_AUTO_OFF_MINUTES
+                    ),
+                )
+            ] = vol.All(vol.Coerce(int), vol.Range(min=5, max=60))
+            switch = options.get(CONF_HD9285_MAINS_SWITCH)
+            key = (
+                vol.Optional(CONF_HD9285_MAINS_SWITCH, default=switch)
+                if switch
+                else vol.Optional(CONF_HD9285_MAINS_SWITCH)
+            )
+            fields[key] = EntitySelector(EntitySelectorConfig(domain="switch"))
+        return self.async_show_form(step_id="init", data_schema=vol.Schema(fields))

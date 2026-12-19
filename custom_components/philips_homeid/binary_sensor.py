@@ -42,6 +42,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import CONF_IS_FEEDER, DOMAIN, OTA_UPDATE_KEY
 from .coordinator import PhilipsHomeIDCoordinator
 from .entity import PhilipsHomeIDEntity
+from .hd9285_auto_off import verified_standby
 from .sensor import get_device_type
 
 _LOGGER = logging.getLogger(__name__)
@@ -313,6 +314,7 @@ async def async_setup_entry(
             "ncp_ready",
             "activation_ready",
             "verified_active",
+            "verified_standby",
         ):
             entities.append(PhilipsHomeIDConnectionSensor(coordinator, key))
 
@@ -434,12 +436,12 @@ class PhilipsHomeIDConnectionSensor(PhilipsHomeIDEntity, BinarySensorEntity):
             return ncp
         if self._key == "verified_active":
             return ncp and state.power_on is True
+        standby = verified_standby(props, state.power_on)
+        if self._key == "verified_standby":
+            return standby
         airfryer = props.get("airfryer", {})
         return (
-            ncp
-            and props.get("productState") == "standby"
-            and props.get("shadow_power_on") is False
-            and props.get("hd9285_ncp_status") == "standby"
+            standby
             and airfryer.get("drawer_open") is False
             and airfryer.get("error") == 0
         )
