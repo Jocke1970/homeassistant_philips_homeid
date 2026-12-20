@@ -82,6 +82,10 @@ async def async_setup_entry(
     # from (issue #40).
     if is_airfryer and is_fusion:
         entities.append(PhilipsHomeIDPowerSwitch(coordinator, coordinator.device_id))
+        if model_name.upper().startswith("HD9285"):
+            entities.append(
+                PhilipsHomeIDSmartShakeSwitch(coordinator, coordinator.device_id)
+            )
 
     # Power switch for Rita espresso machines (FUSION shadow powerOn)
     if device_type == "espresso" and is_fusion:
@@ -360,3 +364,30 @@ class PhilipsHomeIDMujiDisplayLightSwitch(PhilipsHomeIDEntity, SwitchEntity):
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn the display light off."""
         await self._write(0)
+
+
+class PhilipsHomeIDSmartShakeSwitch(PhilipsHomeIDEntity, SwitchEntity):
+    """Opt in to one automatic shake pause for the next manual/custom cook."""
+
+    _attr_translation_key = "smart_shake"
+    _attr_icon = "mdi:hand-wave"
+
+    def __init__(self, coordinator: PhilipsHomeIDCoordinator, device_id: str) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{device_id}_smart_shake"
+
+    @property
+    def is_on(self) -> bool:
+        return self.coordinator.smart_shake_phase != "off"
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {"phase": self.coordinator.smart_shake_phase}
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        self.coordinator.set_smart_shake(True)
+        self.async_write_ha_state()
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        self.coordinator.set_smart_shake(False)
+        self.async_write_ha_state()

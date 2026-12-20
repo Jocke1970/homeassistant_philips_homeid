@@ -838,6 +838,9 @@
       },
       "display_light": {
         "name": "Displaybelysning"
+      },
+      "smart_shake": {
+        "name": "Smart omskakning"
       }
     },
     "update": {

@@ -75,6 +75,7 @@ from .const import (
     RITA_BUILTIN_DRINKS,
 )
 from .hd9285_auto_off import CompletionTracker, same_mains_session, verified_standby
+from .hd9285_smart_shake import SmartShake
 from .local_api import (
     AIRFRYER_STATUS_COOKING,
     AIRFRYER_STATUS_IDLE,
@@ -217,6 +218,7 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
         self._token_lock: asyncio.Lock = asyncio.Lock()
         self._hd9285_power_lock = asyncio.Lock()
         self._hd9285_completion = CompletionTracker()
+        self._smart_shake = SmartShake()
         self._hd9285_off_deadline: datetime | None = None
         self._hd9285_off_handle: asyncio.TimerHandle | None = None
         self._hd9285_off_generation = 0
@@ -281,6 +283,7 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
         self._update_polling_interval(state)
         if _uses_hd9285_power(self):
             self._hd9285_observe_completion()
+            self._observe_smart_shake()
         if new_properties:
             self._notify_new_properties(new_properties)
         self._inject_recipe_name()
@@ -380,6 +383,7 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
                 self._update_polling_interval(None)
                 if _uses_hd9285_power(self):
                     self._hd9285_cancel_auto_off()
+                    self._cancel_smart_shake()
         # A heartbeat that fails is the reconnect's problem, not this one's.
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("MQTT heartbeat error: %s", err)
@@ -445,7 +449,9 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
             _LOGGER.exception("Error fetching data from device")
             raise UpdateFailed(f"Error communicating with device: {err}") from err
 
-    async def _mqtt_command(self, port: str, props: dict[str, Any]) -> bool:
+    async def _mqtt_command(
+        self, port: str, props: dict[str, Any], *, smart_shake: bool = False
+    ) -> bool:
         """Send a command via MQTT for FUSION devices.
 
         False when the appliance refused it or it could not be sent. A write
@@ -458,6 +464,13 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
             self
         ):
             self._hd9285_cancel_auto_off()
+            tracker = getattr(self, "_smart_shake", None)
+            if (
+                tracker is not None
+                and not smart_shake
+                and tracker.phase not in ("off", "armed")
+            ):
+                self._cancel_smart_shake()
         accepted, status, name = await self.hass.async_add_executor_job(
             self.mqtt_client.send_port_command_and_wait,
             port,
@@ -563,6 +576,124 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
                 self._state.power_on = power_on
             await self.async_request_refresh()
         return result
+
+    @property
+    def smart_shake_phase(self) -> str:
+        """Expose current one-shot shake state."""
+        tracker = getattr(self, "_smart_shake", None)
+        return tracker.phase if tracker is not None else "off"
+
+    def set_smart_shake(self, enabled: bool) -> bool:
+        """Arm only before a verified manual/custom cook, or cancel."""
+        if not enabled:
+            self._cancel_smart_shake()
+            return True
+        if not self._state or not _uses_hd9285_power(self):
+            return False
+        result = self._smart_shake.arm(self._hd9285_observation(), self._state.power_on)
+        self.async_update_listeners()
+        return result
+
+    def _cancel_smart_shake(self) -> None:
+        tracker = getattr(self, "_smart_shake", None)
+        if tracker is not None and tracker.enabled:
+            tracker.cancel()
+            self.async_update_listeners()
+
+    def _observe_smart_shake(self) -> None:
+        tracker = getattr(self, "_smart_shake", None)
+        if tracker is None or not tracker.enabled or self._state is None:
+            return
+        action = tracker.observe(
+            self._hd9285_observation(), self._state.power_on, time.monotonic()
+        )
+        if action:
+            self._create_tracked_task(
+                self._async_smart_shake(action, tracker.generation)
+            )
+
+    async def _async_smart_shake(self, action: str, generation: int) -> None:
+        """Pause/resume only with fresh evidence and the same opted-in session."""
+        tracker = self._smart_shake
+        phase = "pausing" if action == "pause" else "resuming"
+
+        def eligible() -> bool:
+            return (
+                tracker.generation == generation
+                and tracker.phase == phase
+                and self._state is not None
+                and tracker.valid(
+                    self._hd9285_observation(), self._state.power_on, time.monotonic()
+                )
+            )
+
+        try:
+            if action == "resume":
+                # Some firmware resumes on drawer insertion without a write.
+                await asyncio.sleep(2)
+            if not eligible() or self._hd9285_power_lock.locked():
+                return
+            async with self._hd9285_power_lock:
+                session = tracker.session
+                if session is None:
+                    return
+                started = time.monotonic()
+                await self._hd9285_read()
+                if (
+                    not await self._hd9285_wait(
+                        session,
+                        lambda p: (
+                            p.get("hd9285_full_status_at", 0) >= started
+                            and p.get("hd9285_shadow_at", 0) >= started
+                        ),
+                    )
+                    or not eligible()
+                ):
+                    return
+                props = self._hd9285_observation()
+                air = props.get("airfryer", {})
+                remaining = air.get("cur_time")
+                if (
+                    props.get("hd9285_ncp_status")
+                    != ("cooking" if action == "pause" else "pause")
+                    or air.get("drawer_open") is not False
+                    or type(remaining) is not int
+                    or tracker.total is None
+                    or not 0 < remaining <= tracker.total / 2
+                ):
+                    return
+                sent = time.monotonic()
+                if not await self._mqtt_command(
+                    "control",
+                    {"status": "pause" if action == "pause" else "cooking"},
+                    smart_shake=True,
+                ):
+                    return
+                if action == "pause":
+                    await self._hd9285_read()
+                    if (
+                        await self._hd9285_wait(
+                            session,
+                            lambda p: (
+                                p.get("hd9285_ncp_status") == "pause"
+                                and p.get("hd9285_status_at", 0) >= sent
+                                and p.get("hd9285_full_status_at", 0) >= sent
+                            ),
+                        )
+                        and eligible()
+                        and self._hd9285_observation()
+                        .get("airfryer", {})
+                        .get("drawer_open")
+                        is False
+                    ):
+                        tracker.paused(time.monotonic())
+                        self.async_update_listeners()
+                        return
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("HD9285 Smart Shake cancelled: %s", err)
+        finally:
+            if tracker.generation == generation and tracker.phase == phase:
+                self._cancel_smart_shake()
 
     def _hd9285_can_start(self) -> bool:
         """Block heating from an unverified activation or power transition."""
@@ -739,6 +870,7 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
         standby may be woken through idle and then setting, using the existing
         preset and temperature unit. Never send a cooking or toggle retry.
         """
+        self._cancel_smart_shake()
         if self._hd9285_power_lock.locked():
             _LOGGER.warning("HD9285 v3: power transition already running")
             return False
@@ -2563,6 +2695,7 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
         alongside the one that replaces it.
         """
         self._hd9285_cancel_auto_off()
+        self._cancel_smart_shake()
         for task in list(self._background_tasks):
             if not task.done():
                 task.cancel()
