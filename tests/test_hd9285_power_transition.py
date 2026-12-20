@@ -307,3 +307,34 @@ async def test_smart_shake_refuses_stale_pause():
     await coordinator._async_smart_shake("pause", tracker.generation)
     coordinator._mqtt_command.assert_not_awaited()
     assert not tracker.enabled
+
+
+@pytest.mark.asyncio
+async def test_smart_shake_accepts_open_drawer_during_pause_confirmation():
+    from custom_components.philips_homeid.hd9285_smart_shake import SmartShake
+
+    coordinator, props = _coordinator(status="setting", cloud_on=True)
+    coordinator._smart_shake = tracker = SmartShake()
+    coordinator.async_update_listeners = MagicMock()
+    props["airfryer"].update(time=120, cur_time=120)
+    assert tracker.arm(props, True)
+    props["hd9285_ncp_status"] = "cooking"
+    tracker.observe(props, True, time.monotonic())
+    props["airfryer"]["cur_time"] = 60
+    assert tracker.observe(props, True, time.monotonic()) == "pause"
+
+    async def command(port, payload, **kwargs):
+        props["hd9285_ncp_status"] = payload["status"]
+        if payload["status"] == "pause":
+            props["airfryer"]["drawer_open"] = True
+            tracker.observe(props, True, time.monotonic())
+        return True
+
+    coordinator._mqtt_command = AsyncMock(side_effect=command)
+    await coordinator._async_smart_shake("pause", tracker.generation)
+    assert tracker.phase == "wait_close"
+    coordinator._mqtt_command.assert_awaited_once()
+    props["airfryer"]["drawer_open"] = False
+    assert tracker.observe(props, True, time.monotonic()) == "resume"
+    await coordinator._async_smart_shake("resume", tracker.generation)
+    assert tracker.last_result == "resume_sent"

@@ -583,6 +583,12 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
         tracker = getattr(self, "_smart_shake", None)
         return tracker.phase if tracker is not None else "off"
 
+    @property
+    def smart_shake_result(self) -> str:
+        """Expose the last one-shot result for diagnostics."""
+        tracker = getattr(self, "_smart_shake", None)
+        return tracker.last_result if tracker is not None else "not_armed"
+
     def set_smart_shake(self, enabled: bool) -> bool:
         """Arm only before a verified manual/custom cook, or cancel."""
         if not enabled:
@@ -594,19 +600,36 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
         self.async_update_listeners()
         return result
 
-    def _cancel_smart_shake(self) -> None:
+    def _cancel_smart_shake(self, reason: str = "cancelled") -> None:
         tracker = getattr(self, "_smart_shake", None)
         if tracker is not None and tracker.enabled:
-            tracker.cancel()
+            tracker.cancel(reason)
             self.async_update_listeners()
 
     def _observe_smart_shake(self) -> None:
         tracker = getattr(self, "_smart_shake", None)
         if tracker is None or not tracker.enabled or self._state is None:
             return
-        action = tracker.observe(
-            self._hd9285_observation(), self._state.power_on, time.monotonic()
-        )
+        previous = tracker.phase
+        observation = self._hd9285_observation()
+        action = tracker.observe(observation, self._state.power_on, time.monotonic())
+        if previous != tracker.phase:
+            air = observation.get("airfryer", {})
+            _LOGGER.info(
+                "HD9285 Smart Shake: %s -> %s (%s); status=%s drawer=%s "
+                "power=%s shadow=%s product=%s preset=%s remaining=%s total=%s",
+                previous,
+                tracker.phase,
+                tracker.last_result,
+                observation.get("hd9285_ncp_status"),
+                air.get("drawer_open"),
+                self._state.power_on,
+                observation.get("shadow_power_on"),
+                observation.get("productState"),
+                air.get("preset"),
+                air.get("cur_time"),
+                air.get("time"),
+            )
         if action:
             self._create_tracked_task(
                 self._async_smart_shake(action, tracker.generation)
@@ -627,6 +650,8 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
                 )
             )
 
+        reason = "command_not_verified"
+        followup = False
         try:
             if action == "resume":
                 # Some firmware resumes on drawer insertion without a write.
@@ -663,13 +688,17 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
                 ):
                     return
                 sent = time.monotonic()
+                if action == "pause":
+                    tracker.pause_sent_at = sent
                 if not await self._mqtt_command(
                     "control",
                     {"status": "pause" if action == "pause" else "cooking"},
                     smart_shake=True,
                 ):
+                    reason = "command_rejected"
                     return
                 if action == "pause":
+                    reason = "pause_not_confirmed"
                     await self._hd9285_read()
                     if (
                         await self._hd9285_wait(
@@ -681,19 +710,30 @@ class PhilipsHomeIDCoordinator(DataUpdateCoordinator[LocalDeviceState | None]):
                             ),
                         )
                         and eligible()
-                        and self._hd9285_observation()
-                        .get("airfryer", {})
-                        .get("drawer_open")
-                        is False
                     ):
-                        tracker.paused(time.monotonic())
-                        self.async_update_listeners()
-                        return
+                        drawer = (
+                            self._hd9285_observation()
+                            .get("airfryer", {})
+                            .get("drawer_open")
+                        )
+                        if type(drawer) is bool:
+                            followup = (
+                                tracker.paused(time.monotonic(), drawer) == "resume"
+                            )
+                            self.async_update_listeners()
+                            if followup:
+                                self._create_tracked_task(
+                                    self._async_smart_shake("resume", generation)
+                                )
+                            return
+                else:
+                    reason = "resume_sent"
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("HD9285 Smart Shake cancelled: %s", err)
         finally:
             if tracker.generation == generation and tracker.phase == phase:
-                self._cancel_smart_shake()
+                _LOGGER.info("HD9285 Smart Shake %s: %s", action, reason)
+                self._cancel_smart_shake(reason)
 
     def _hd9285_can_start(self) -> bool:
         """Block heating from an unverified activation or power transition."""

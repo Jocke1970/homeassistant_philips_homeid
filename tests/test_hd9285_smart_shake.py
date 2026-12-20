@@ -114,3 +114,43 @@ def test_manual_pause_before_midpoint_cancels():
     shake.observe(report("cooking", 120), True, 1)
     assert shake.observe(report("pause", 80), True, 40) is None
     assert not shake.enabled
+
+
+def test_drawer_open_before_pause_command_cancels():
+    shake = prepare()
+    shake.observe(report("pause", 60, True), True, 62)
+    assert not shake.enabled
+    assert shake.last_result == "drawer_open_before_pause"
+
+
+def test_open_during_pause_confirmation_waits_for_close():
+    shake = prepare()
+    shake.pause_sent_at = 61
+    props = report("pause", 60, True, hd9285_status_at=62, hd9285_full_status_at=62)
+    assert shake.observe(props, True, 62) is None
+    assert shake.phase == "pausing"
+    assert shake.paused(63, True) is None
+    assert shake.phase == "wait_close"
+    assert shake.observe(report("pause", 60), True, 64) == "resume"
+
+
+def test_verified_open_and_close_during_pause_confirmation_is_not_lost():
+    shake = prepare()
+    shake.pause_sent_at = 61
+    shake.observe(
+        report("pause", 60, True, hd9285_status_at=62, hd9285_full_status_at=62),
+        True,
+        62,
+    )
+    shake.observe(report("pause", 60), True, 63)
+    assert shake.paused(64) == "resume"
+    assert shake.phase == "resuming"
+
+
+def test_unverified_open_close_during_pause_confirmation_does_not_resume():
+    shake = prepare()
+    shake.pause_sent_at = 61
+    shake.observe(report("pause", 60, True), True, 62)
+    shake.observe(report("pause", 60), True, 63)
+    assert shake.paused(64) is None
+    assert shake.phase == "wait_open"

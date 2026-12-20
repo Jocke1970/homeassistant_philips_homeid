@@ -382,7 +382,10 @@ class PhilipsHomeIDSmartShakeSwitch(PhilipsHomeIDEntity, SwitchEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        return {"phase": self.coordinator.smart_shake_phase}
+        return {
+            "phase": self.coordinator.smart_shake_phase,
+            "last_result": self.coordinator.smart_shake_result,
+        }
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         self.coordinator.set_smart_shake(True)
